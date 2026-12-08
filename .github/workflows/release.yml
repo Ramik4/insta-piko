@@ -1,0 +1,276 @@
+name: Release Instagram Piko RLX
+
+# Patches the stock Instagram app with RLX Patches (Piko's Instagram patches, as Morphe Manager selects
+# them by default) and signs it. The stock app is an asset of the draft release `source` of this
+# repository (drafts are not public): an .apkm bundle (Morphe CLI merges it) or an .apk. If there are
+# several, the newest version is used.
+# Test builds (publish unchecked) are in the Artifacts of the run only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rlx:
+        description: "RLX Patches: release (latest release), a release tag such as v2.6.0, or a branch (test builds only)"
+        required: true
+        default: "release"
+        type: string
+      publish:
+        description: "Publish the release (unchecked: test build in Artifacts only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  # Reading the assets of the draft release needs write access to the contents.
+  contents: write
+  packages: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PATCHES_REPO: Ramik4/rlx-patches
+  APP_TITLE: "Instagram Piko RLX"
+  APP_PACKAGE: com.instagram.android
+  FILE_PREFIX: Instagram_Piko
+  # Patches these builds apply in addition to those selected by default, and options: one patch per line,
+  # "Patch name" or "Patch name | key=value"
+  EXTRA_PATCHES: |
+    Disable Play Store updates
+  # Time zone of the phone the test builds are unzipped on
+  LOCAL_TZ: Asia/Dubai
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Resolve RLX Patches version
+        env:
+          RLX: ${{ inputs.rlx }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          case "$RLX" in
+            release|"") REF=$(gh api "repos/$PATCHES_REPO/releases/latest" -q .tag_name) ;;
+            v[0-9]*)    REF=$(gh api "repos/$PATCHES_REPO/releases/tags/$RLX" -q .tag_name) ;;
+            *)
+              # A branch is only built for testing, never published
+              [ "$PUBLISH" != "true" ] || { echo "::error::A branch of RLX Patches is for test builds only. Uncheck 'Publish the release'."; exit 1; }
+              REF=$RLX ;;
+          esac
+          [ -n "$REF" ] && [ "$REF" != null ] || { echo "::error::RLX Patches '$RLX' not found"; exit 1; }
+          echo "RLX Patches: $REF"
+          echo "PATCHES_REF=$REF" >> "$GITHUB_ENV"
+
+      - name: Checkout RLX Patches
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.PATCHES_REPO }}
+          ref: ${{ env.PATCHES_REF }}
+          path: patches-src
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build patches
+        working-directory: patches-src
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RLX_VER=$(sed -n 's/^version *= *//p' rlx/rlx.properties)
+          [ -n "$RLX_VER" ] || { echo "::error::Could not read the RLX version"; exit 1; }
+          echo "RLX_VER=$RLX_VER" >> "$GITHUB_ENV"
+          ./gradlew :patches:generatePatchesList :patches:buildAndroid --no-daemon
+          cp "patches/build/libs/rlx-patches-${RLX_VER}.mpp" "$RUNNER_TEMP/patches.mpp"
+          # The patches Morphe Manager selects for the app: those enabled by default
+          jq -r --arg pkg "$APP_PACKAGE" '.patches[] | select(.default and (.compatiblePackages != null)
+                 and (.compatiblePackages | any(.packageName == $pkg))) | "  ✓ \(.name)"' patches-list.json \
+            | sort | tee "$RUNNER_TEMP/patches.txt"
+          [ -s "$RUNNER_TEMP/patches.txt" ] || { echo "::error::No patches for $APP_PACKAGE in RLX Patches $PATCHES_REF"; exit 1; }
+
+      - name: Download Morphe CLI
+        run: |
+          # The CLI must use the same patcher as the patches, or it cannot load them.
+          PATCHER=$(sed -n 's/^morphe-patcher *= *"\(.*\)"/\1/p' patches-src/gradle/libs.versions.toml)
+          echo "Patcher of the patches: $PATCHER"
+          CLI_TAG=""
+          for tag in $(gh api "repos/MorpheApp/morphe-cli/releases?per_page=30" -q '.[] | select(.draft | not) | .tag_name'); do
+            cli_patcher=$(gh api "repos/MorpheApp/morphe-cli/contents/gradle/libs.versions.toml?ref=$tag" -q .content \
+              | base64 -d | sed -n 's/^morphe-patcher *= *"\(.*\)"/\1/p')
+            if [ "$cli_patcher" = "$PATCHER" ]; then CLI_TAG=$tag; break; fi
+          done
+          if [ -z "$CLI_TAG" ]; then
+            CLI_TAG=$(gh api "repos/MorpheApp/morphe-cli/releases/latest" -q .tag_name)
+            echo "::warning::No Morphe CLI uses patcher $PATCHER, using the latest release $CLI_TAG"
+          fi
+          echo "Morphe CLI: $CLI_TAG"
+          gh release download "$CLI_TAG" -R MorpheApp/morphe-cli -p 'morphe-desktop-*-all.jar' -D "$RUNNER_TEMP/cli"
+          mv "$RUNNER_TEMP"/cli/*.jar "$RUNNER_TEMP/morphe-cli.jar"
+
+      - name: Download source APK
+        run: |
+          # A draft has no tag yet, so it is found in the list of releases.
+          mapfile -t URLS < <(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            -q '.[] | select(.tag_name=="source") | .assets[] | select(.name|test("\\.(apk|apkm)$")) | "\(.url) \(.name)"')
+          [ "${#URLS[@]}" -gt 0 ] || { echo "::error::No .apkm or .apk in the draft release 'source'. Upload the stock app ($APP_PACKAGE) there."; exit 1; }
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          mkdir -p "$RUNNER_TEMP/src"
+          SRC="" VER="" CODE=-1
+          for i in "${!URLS[@]}"; do
+            read -r url name <<< "${URLS[$i]}"
+            f="$RUNNER_TEMP/src/source-$i.${name##*.}"
+            gh api -H "Accept: application/octet-stream" "$url" > "$f"
+            # The version of a bundle is in its base.apk.
+            base=$f
+            if [ "${f##*.}" = apkm ]; then
+              base="$RUNNER_TEMP/src/base-$i.apk"
+              unzip -p "$f" base.apk > "$base" || { echo "::warning::$name has no base.apk, skipped"; continue; }
+            fi
+            badging=$("$AAPT" dump badging "$base" | head -1)
+            p=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+            v=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+            c=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$badging")
+            echo "Found $name: $p $v ($c)"
+            [ "$p" = "$APP_PACKAGE" ] || { echo "::warning::Not $APP_PACKAGE, skipped"; continue; }
+            if [ "${c:-0}" -gt "$CODE" ]; then
+              SRC=$f; VER=$v; CODE=$c
+            fi
+          done
+          [ -n "$SRC" ] || { echo "::error::No $APP_PACKAGE app in the draft release 'source'"; exit 1; }
+          echo "$APP_TITLE $VER"
+          echo "AAPT=$AAPT" >> "$GITHUB_ENV"
+          echo "SRC_APK=$SRC" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Restore keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/morphe.keystore"
+            # Size and format of the key, to compare with the keystore file (the key itself is not shown)
+            magic=$(head -c4 "$RUNNER_TEMP/morphe.keystore" | od -An -tx1 | tr -d ' \n')
+            case "$magic" in
+              feedfeed) format=JKS ;;
+              3082*|3080*) format=PKCS12 ;;
+              00000001|00000002) format=BKS ;;
+              *) format="unknown ($magic)" ;;
+            esac
+            echo "Keystore: $(stat -c%s "$RUNNER_TEMP/morphe.keystore") bytes, format $format"
+          elif [ "$PUBLISH" = "true" ]; then
+            echo "::error::Secret KEYSTORE_B64 is not set. Without the signing key, updates cannot be installed over older builds"
+            exit 1
+          else
+            echo "::warning::Secret KEYSTORE_B64 is not set: the test build is signed with a new test key and cannot be installed over a build with another signature"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/morphe.keystore" -storetype PKCS12 \
+              -alias Morphe -storepass Morphe -keypass Morphe -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=RLX test build"
+            echo "TEST_KEY=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Patch
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          # As in yt-morphe: only KEYSTORE_B64 is needed; the keystore password may be empty, the alias and the
+          # key password default to Morphe. The generated test key has the password Morphe.
+          STORE_PASSWORD="${KEYSTORE_PASSWORD}"
+          [ "${TEST_KEY:-}" != true ] || STORE_PASSWORD=Morphe
+          BUILD=$GITHUB_RUN_NUMBER
+          TAG="v${APP_VERSION}-rlx${RLX_VER}-b${BUILD}"
+          OUT="$RUNNER_TEMP/out/${FILE_PREFIX}-v${APP_VERSION}_RLX-v${RLX_VER}.apk"
+          mkdir -p "$RUNNER_TEMP/out"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "OUT_APK=$OUT" >> "$GITHUB_ENV"
+          # No options file: Morphe CLI applies the patches selected by default, as Morphe Manager, and
+          # the extra patches of these builds (EXTRA_PATCHES). A patch that fails stops the build.
+          extra_args=()
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            name="${line%% | *}"
+            extra_args+=(-e "$name")
+            # The list of the summary and the release notes shows each patch once, with its options
+            grep -vxF "  ✓ $name" "$RUNNER_TEMP/patches.txt" > "$RUNNER_TEMP/patches.tmp" || true
+            mv "$RUNNER_TEMP/patches.tmp" "$RUNNER_TEMP/patches.txt"
+            if [ "$name" != "$line" ]; then
+              extra_args+=(-O "${line#* | }")
+              echo "  ✓ $name (${line#* | })" >> "$RUNNER_TEMP/patches.txt"
+            else
+              echo "  ✓ $name" >> "$RUNNER_TEMP/patches.txt"
+            fi
+          done <<< "$EXTRA_PATCHES"
+          sort -o "$RUNNER_TEMP/patches.txt" "$RUNNER_TEMP/patches.txt"
+          echo "Patches: $(wc -l < "$RUNNER_TEMP/patches.txt")"
+          java -jar "$RUNNER_TEMP/morphe-cli.jar" patch \
+            -p "$RUNNER_TEMP/patches.mpp" \
+            "${extra_args[@]}" \
+            --keystore "$RUNNER_TEMP/morphe.keystore" \
+            --keystore-password "$STORE_PASSWORD" \
+            --keystore-entry-alias "${KEY_ALIAS:-Morphe}" \
+            --keystore-entry-password "${KEY_PASSWORD:-Morphe}" \
+            -r "$RUNNER_TEMP/out/result.json" \
+            -t "$RUNNER_TEMP/tmp" \
+            -o "$OUT" \
+            "$SRC_APK" 2>&1 | tee "$RUNNER_TEMP/patch.log"
+          # An option that does not exist is only a warning of Morphe CLI
+          if grep -F "Could not set option" "$RUNNER_TEMP/patch.log"; then
+            echo "::error::An option of EXTRA_PATCHES was not set"
+            exit 1
+          fi
+          pkg=$("$AAPT" dump badging "$OUT" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          [ -n "$pkg" ] || { echo "::error::The patched APK cannot be read"; exit 1; }
+          echo "Package: $pkg"
+          {
+            echo "## $APP_TITLE $APP_VERSION · RLX Patches $RLX_VER ($PATCHES_REF)"
+            echo
+            echo "Patches:"
+            echo '```'
+            cat "$RUNNER_TEMP/patches.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set local time of test build
+        if: ${{ !inputs.publish }}
+        run: |
+          # The artifact zip stores the time without a time zone, and the phone reads it as local time.
+          touch -d "$(TZ="$LOCAL_TZ" date '+%Y-%m-%d %H:%M:%S')" "$RUNNER_TEMP"/out/*.apk
+
+      - name: Upload test build
+        if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-build
+          path: |
+            ${{ runner.temp }}/out/*.apk
+            ${{ runner.temp }}/out/result.json
+          retention-days: 3
+
+      - name: Publish release
+        if: ${{ inputs.publish }}
+        run: |
+          {
+            echo "$APP_TITLE $APP_VERSION patched with [RLX Patches $RLX_VER](https://github.com/$PATCHES_REPO/releases/tag/$PATCHES_REF)."
+            echo
+            echo "## 🧩 Patches"
+            echo
+            sed 's/^  ✓ /- /' "$RUNNER_TEMP/patches.txt"
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" "$OUT_APK" \
+            --title "$APP_TITLE v$APP_VERSION · RLX Patches $RLX_VER" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest
