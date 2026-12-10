@@ -5,6 +5,7 @@ name: Release Instagram Piko RLX
 # repository (drafts are not public): an .apkm bundle (Morphe CLI merges it) or an .apk. If there are
 # several, the newest version is used.
 # Test builds (publish unchecked) are in the Artifacts of the run only.
+# With `piko` set, the patches are built from that branch of Ramik4/piko instead (test builds only).
 
 on:
   workflow_dispatch:
@@ -13,6 +14,16 @@ on:
         description: "RLX Patches: release (latest release), a release tag such as v2.6.0, or a branch (test builds only)"
         required: true
         default: "release"
+        type: string
+      piko:
+        description: "Branch of Ramik4/piko to build the patches from instead of RLX Patches (test builds only, empty: RLX Patches)"
+        required: false
+        default: ""
+        type: string
+      extra_patches:
+        description: "Patches to apply in addition to the default ones, separated by ';' (such as Glass navigation bar)"
+        required: false
+        default: ""
         type: string
       publish:
         description: "Publish the release (unchecked: test build in Artifacts only)"
@@ -31,6 +42,7 @@ concurrency:
 
 env:
   PATCHES_REPO: Ramik4/rlx-patches
+  PIKO_REPO: Ramik4/piko
   APP_TITLE: "Instagram Piko RLX"
   APP_PACKAGE: com.instagram.android
   FILE_PREFIX: Instagram_Piko
@@ -59,8 +71,19 @@ jobs:
       - name: Resolve RLX Patches version
         env:
           RLX: ${{ inputs.rlx }}
+          PIKO: ${{ inputs.piko }}
           PUBLISH: ${{ inputs.publish }}
         run: |
+          if [ -n "$PIKO" ]; then
+            # A Piko branch is only built for testing, never published
+            [ "$PUBLISH" != "true" ] || { echo "::error::A branch of $PIKO_REPO is for test builds only. Uncheck 'Publish the release'."; exit 1; }
+            gh api "repos/$PIKO_REPO/branches/$PIKO" -q .name > /dev/null || { echo "::error::Branch '$PIKO' of $PIKO_REPO not found"; exit 1; }
+            echo "Piko: $PIKO_REPO@$PIKO"
+            { echo "PATCHES_SOURCE=piko"; echo "PATCHES_SRC_REPO=$PIKO_REPO"; echo "PATCHES_REF=$PIKO"; } >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "PATCHES_SOURCE=rlx" >> "$GITHUB_ENV"
+          echo "PATCHES_SRC_REPO=$PATCHES_REPO" >> "$GITHUB_ENV"
           case "$RLX" in
             release|"") REF=$(gh api "repos/$PATCHES_REPO/releases/latest" -q .tag_name) ;;
             v[0-9]*)    REF=$(gh api "repos/$PATCHES_REPO/releases/tags/$RLX" -q .tag_name) ;;
@@ -76,7 +99,7 @@ jobs:
       - name: Checkout RLX Patches
         uses: actions/checkout@v5
         with:
-          repository: ${{ env.PATCHES_REPO }}
+          repository: ${{ env.PATCHES_SRC_REPO }}
           ref: ${{ env.PATCHES_REF }}
           path: patches-src
 
@@ -88,11 +111,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          RLX_VER=$(sed -n 's/^version *= *//p' rlx/rlx.properties)
-          [ -n "$RLX_VER" ] || { echo "::error::Could not read the RLX version"; exit 1; }
-          echo "RLX_VER=$RLX_VER" >> "$GITHUB_ENV"
-          ./gradlew :patches:generatePatchesList :patches:buildAndroid --no-daemon
-          cp "patches/build/libs/rlx-patches-${RLX_VER}.mpp" "$RUNNER_TEMP/patches.mpp"
+          if [ "$PATCHES_SOURCE" = piko ]; then
+            PIKO_VER=$(sed -n 's/^version *= *//p' gradle.properties)
+            [ -n "$PIKO_VER" ] || { echo "::error::Could not read the Piko version"; exit 1; }
+            # RLX_VER names the patches in file names and the summary
+            RLX_VER="$PIKO_VER-$(git rev-parse --short HEAD)"
+            echo "RLX_VER=$RLX_VER" >> "$GITHUB_ENV"
+            echo "PATCHES_LABEL=Piko" >> "$GITHUB_ENV"
+            ./gradlew :patches:generatePatchesList :patches:buildAndroid --no-daemon
+            cp "patches/build/libs/patches-${PIKO_VER}.mpp" "$RUNNER_TEMP/patches.mpp"
+          else
+            RLX_VER=$(sed -n 's/^version *= *//p' rlx/rlx.properties)
+            [ -n "$RLX_VER" ] || { echo "::error::Could not read the RLX version"; exit 1; }
+            echo "RLX_VER=$RLX_VER" >> "$GITHUB_ENV"
+            echo "PATCHES_LABEL=RLX" >> "$GITHUB_ENV"
+            ./gradlew :patches:generatePatchesList :patches:buildAndroid --no-daemon
+            cp "patches/build/libs/rlx-patches-${RLX_VER}.mpp" "$RUNNER_TEMP/patches.mpp"
+          fi
+          cp patches-list.json "$RUNNER_TEMP/patches-list.json"
           # The patches Morphe Manager selects for the app: those enabled by default
           jq -r --arg pkg "$APP_PACKAGE" '.patches[] | select(.default and (.compatiblePackages != null)
                  and (.compatiblePackages | any(.packageName == $pkg))) | "  ✓ \(.name)"' patches-list.json \
@@ -185,6 +221,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RUN_EXTRA_PATCHES: ${{ inputs.extra_patches }}
         run: |
           set -Eeuo pipefail
           # As in yt-morphe: only KEYSTORE_B64 is needed; the keystore password may be empty, the alias and the
@@ -193,16 +230,29 @@ jobs:
           [ "${TEST_KEY:-}" != true ] || STORE_PASSWORD=Morphe
           BUILD=$GITHUB_RUN_NUMBER
           TAG="v${APP_VERSION}-rlx${RLX_VER}-b${BUILD}"
-          OUT="$RUNNER_TEMP/out/${FILE_PREFIX}-v${APP_VERSION}_RLX-v${RLX_VER}.apk"
+          OUT="$RUNNER_TEMP/out/${FILE_PREFIX}-v${APP_VERSION}_${PATCHES_LABEL}-v${RLX_VER}.apk"
           mkdir -p "$RUNNER_TEMP/out"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "OUT_APK=$OUT" >> "$GITHUB_ENV"
           # No options file: Morphe CLI applies the patches selected by default, as Morphe Manager, and
           # the extra patches of these builds (EXTRA_PATCHES). A patch that fails stops the build.
           extra_args=()
+          ALL_EXTRA="$EXTRA_PATCHES"
+          # Patches asked for in this run, separated by ';'
+          IFS=';' read -ra run_extra <<< "$RUN_EXTRA_PATCHES"
+          for item in "${run_extra[@]}"; do
+            item=$(sed 's/^ *//; s/ *$//' <<< "$item")
+            [ -z "$item" ] || ALL_EXTRA+=$'\n'"$item"
+          done
           while IFS= read -r line; do
             [ -n "$line" ] || continue
             name="${line%% | *}"
+            # A Piko branch has only Piko's patches: skip the extra patches of RLX Patches it lacks
+            if [ "$PATCHES_SOURCE" = piko ] && ! jq -e --arg n "$name" 'any(.patches[]; .name == $n)' \
+                "$RUNNER_TEMP/patches-list.json" > /dev/null; then
+              echo "::notice::'$name' is not in $PATCHES_SRC_REPO@$PATCHES_REF, skipped"
+              continue
+            fi
             extra_args+=(-e "$name")
             # The list of the summary and the release notes shows each patch once, with its options
             grep -vxF "  ✓ $name" "$RUNNER_TEMP/patches.txt" > "$RUNNER_TEMP/patches.tmp" || true
@@ -213,7 +263,7 @@ jobs:
             else
               echo "  ✓ $name" >> "$RUNNER_TEMP/patches.txt"
             fi
-          done <<< "$EXTRA_PATCHES"
+          done <<< "$ALL_EXTRA"
           sort -o "$RUNNER_TEMP/patches.txt" "$RUNNER_TEMP/patches.txt"
           echo "Patches: $(wc -l < "$RUNNER_TEMP/patches.txt")"
           java -jar "$RUNNER_TEMP/morphe-cli.jar" patch \
@@ -236,7 +286,7 @@ jobs:
           [ -n "$pkg" ] || { echo "::error::The patched APK cannot be read"; exit 1; }
           echo "Package: $pkg"
           {
-            echo "## $APP_TITLE $APP_VERSION · RLX Patches $RLX_VER ($PATCHES_REF)"
+            echo "## $APP_TITLE $APP_VERSION · $PATCHES_LABEL Patches $RLX_VER ($PATCHES_SRC_REPO@$PATCHES_REF)"
             echo
             echo "Patches:"
             echo '```'
